@@ -30,6 +30,52 @@ Windows 桌面端导入图片
 - **输出协议：** 模型输出 5 个 logits，桌面端做 softmax 后显示各类分数。级别编号 0–4 对应 No DR、Mild、Moderate、Severe、Proliferative DR，映射见 [labels.json](models/labels.json)。
 - **验证边界：** 导出脚本的随机输入测试不等于验证 Python 和 C++ 输出逐项一致，也不代表临床有效性。仓库的 [评估汇总](models/evaluation_results.json) 是一次内部验证记录；界面帮助和导出报告里的评估数字是固定示例，不会随新模型自动更新。
 
+## 实现步骤：从数据到桌面 App
+
+下面按运行顺序解释每一步。命令和安装方法见后面的「快速开始」。
+
+### 1. 读取标签和眼底图像
+
+[dataset.py](train/dataset.py) 把 `train.csv` 中的图像 ID 和 `diagnosis` 标签对应到 `train_images/` 里的文件。标签是 0–4 的整数。Dataset 每次取一张图：Pillow 解码，按亮度裁去黑边，再转为 RGB。最终交给 DataLoader 的是一张图的张量和一个整数标签，而不是文件名或病历文本。
+
+### 2. 划分集合和构造训练批次
+
+[train.py](train/train.py) 按类别分层划分，默认 **80% 训练、20% 验证**，随机种子为 `42`。两套图像变换都缩放到 `384 × 384` 并做 ImageNet 标准化；翻转、旋转等随机增强只用于训练，验证不加随机增强。训练集默认按类别频率设置加权采样，使少数类别有更多机会进入一个批次；验证集不做这类重采样。
+
+### 3. 训练模型和保存检查点
+
+[model.py](train/model.py) 从 torchvision 构造 EfficientNet-B0（默认）或 ResNet-18，将原分类头改成输出 5 个 logits。一个批次的流程是：图像前向计算 → 将 logits 与真值标签交给损失函数 → 反向传播 → 更新参数。默认用 Focal Loss，减弱已经容易分对的样本对损失的影响；它与上一步的加权采样分别作用在**损失**和**抽样**上。
+
+每个训练周期后，用验证集计算指标。默认按 QWK 选出 `models/best_model.pth`，并保存最近一次的 `last_model.pth`；训练指标写进 `training_log.csv`。分辨率、学习率、批大小、轮数和早停等参数在 [config.yaml](train/config.yaml) 中设置。
+
+### 4. 用验证集评估，不用单张图代替评估
+
+[evaluate.py](train/evaluate.py) 读取指定检查点，按相同配置重建验证集，对每张图保存真实等级与预测等级，再汇总：
+
+| 指标 | 看什么 |
+| --- | --- |
+| Accuracy | 预测等级与实际标签完全相同的比例 |
+| QWK | 考虑等级顺序；差 3 级比差 1 级受到更大的惩罚 |
+| Macro-F1 | 先计算每一类 F1，再对类别平均 |
+| 混淆矩阵 | 哪些真实等级经常被误分成哪一类 |
+
+这里验证的是内部划分上的表现，不是外部测试，更不是临床验证。
+
+### 5. 把 PyTorch 检查点变成桌面端可用的 ONNX
+
+[export_onnx.py](train/export_onnx.py) 按配置重建网络并加载权重，在 CPU 上用 `1 × 3 × 384 × 384` 的示例张量导出计算图，输入名为 `input`，输出名为 `output`。导出后脚本用 Python ONNX Runtime 和随机张量试跑，确认这条加载与执行链路可用；它没有用真实图像比对 Python 与 C++ 的结果一致性。桌面端使用的是 ONNX 和同目录的外部权重，不会直接读取 `.pth`。
+
+### 6. 桌面 App 把一张图变成模型输入
+
+[MainWindow.cpp](app/MainWindow.cpp) 通过 Qt 选文件、读字节，再交给 OpenCV 解码。之后 [ImageProcessor.cpp](app/ImageProcessor.cpp) 分两路处理：
+
+- **展示：** 生成适合界面显示的图像，可开启 CLAHE 局部对比度增强。它只改变预览。
+- **推理：** 由原始解码图裁黑边并缩放到 `384 × 384`；BGR 转 RGB，像素除以 255，逐通道减均值、除以标准差，再把交错像素排成模型需要的 NCHW 张量。训练端和桌面端用不同图像库，项目没有宣称两边的预处理结果逐像素完全相同。
+
+### 7. 本地推理、展示分数并导出 TXT
+
+[DrClassifier.cpp](app/DrClassifier.cpp) 加载 ONNX Runtime 会话，检查模型和外部权重，送入一张图的张量，在本机 CPU 获取 logits。它用 softmax 转成五个相对分数，再取最高分对应的等级。界面根据等级和分数展示提示，不把分数当成经过校准的临床风险。成功识别后，[ReportGenerator.cpp](app/ReportGenerator.cpp) 把当前图像信息、模型信息、预测分数和免责声明写入 TXT。
+
 ## 快速开始
 
 ### 1. 获取数据、训练并导出模型
@@ -79,3 +125,13 @@ cmake --build app/build --config Release
 ## 数据与许可
 
 项目源码和随附技术文档按 [MIT 许可证](LICENSE) 发布。仓库不分发训练数据、眼底原图、模型权重、生成的报告或本地依赖。APTOS 2019 数据和第三方库各自遵循原有条款，不因本仓库采用 MIT 而改变。
+
+## App 使用说明书
+
+1. **启动并检查模型。** 运行 `RetinaAssistantApp.exe`。右侧显示「模型状态：已加载」才可以识别。若未加载，打开「设置」选择 `model.onnx`，确认 `model.onnx.data` 与它同目录，并应用设置。
+2. **导入图像。** 点击「导入眼底图像」（`Ctrl+O`），选取有权使用的 JPG、JPEG、PNG 或 BMP。先确认中间预览和文件名正确。
+3. **可选：看增强预览。** 点「图像预处理」（`Ctrl+P`）对比原图与处理后的显示图；不点也可以直接识别。CLAHE 不会改动模型输入。
+4. **开始识别。** 点「开始辅助识别」（`Ctrl+R`），到右侧查看预测等级、五类分数和复核提示。分数接近或置信度较低时，不要把最高分当作可靠诊断。
+5. **保存或开始下一张。** 识别成功后点「生成分析报告」（`Ctrl+S`）。默认保存到 `output/reports/`，弹窗会给出准确路径。点「清空结果」（`Ctrl+L`）后可处理下一张。不要公开带真实受检者信息的图像或报告。
+
+设置项、快捷键与故障排查见 [完整 App 使用说明书](docs/user_manual.md)。
