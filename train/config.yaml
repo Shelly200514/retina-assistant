@@ -1,0 +1,49 @@
+# ── 数据 ──────────────────────────────────────────────────────────────────
+dataset_csv: ../data/raw/train.csv
+image_dir: ../data/raw/train_images
+num_classes: 5
+image_size: 384           # 提高分辨率以保留眼底细节
+val_ratio: 0.2
+random_seed: 42
+num_workers: 0            # Windows 下必须为 0，避免多进程报错
+
+# ── 模型 ──────────────────────────────────────────────────────────────────
+model_name: efficientnet_b0   # resnet18 | efficientnet_b0
+use_pretrained: true
+in_channels: 3
+
+# ── 训练超参 ──────────────────────────────────────────────────────────────
+batch_size: 8
+epochs: 30
+learning_rate: 0.0001
+weight_decay: 0.0001
+
+# ── 损失函数 ──────────────────────────────────────────────────────────────
+loss_type: focal              # ce | weighted_ce | focal
+focal_gamma: 2.0
+use_class_weight: true        # 传给 loss 的类别权重
+
+# ── 类别不均衡 ────────────────────────────────────────────────────────────
+use_weighted_sampler: true    # DataLoader 用 WeightedRandomSampler
+
+# ── 调度器 ────────────────────────────────────────────────────────────────
+scheduler_type: cosine        # cosine | plateau
+lr_scheduler_patience: 4      # 仅 plateau 生效
+
+# ── 早停 ──────────────────────────────────────────────────────────────────
+early_stopping_patience: 8
+save_metric: qwk              # qwk | accuracy | val_loss
+
+# ── AMP 混合精度 ──────────────────────────────────────────────────────────
+use_amp: true                 # 无 GPU 时自动关闭
+
+# ── 输出 ──────────────────────────────────────────────────────────────────
+output_dir: ../models
+best_model_name: best_model.pth
+last_model_name: last_model.pth
+history_name: training_log.csv
+
+# ── 断点续训 ──────────────────────────────────────────────────────────────
+resume_checkpoint:            # 留空则从头训练；填写路径可恢复
+resume_optimizer: false
+append_history: true
